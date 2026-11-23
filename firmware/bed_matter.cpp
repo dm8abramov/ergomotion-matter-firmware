@@ -1,5 +1,6 @@
 #include "bed_matter.h"
 #include "bed_bridge.h"
+#include "diag.h"
 #include "position_control.h"
 #include "ota.h"
 #include "status_led.h"
@@ -57,6 +58,7 @@ Power requestedPower = Power::On;
 uint32_t submitted = 0;
 struct Feedback { uint16_t raw[2]; bool valid[2]; bool fresh; std::optional<Channel> preset; };
 Feedback feedback{};
+uint64_t lastTelemetry = 0;
 uint8_t previousLevel[2]{};
 
 // Reads and subscription reports must encode the same live state. The SDK
@@ -140,7 +142,10 @@ class BedCommands : public CommandHandlerInterface {
     for (int i = 0; i < 2; ++i) if (axes[i].getEndPointId() == id) index = i;
     for (int i = 0; i < 3; ++i) if (switches[i].getEndPointId() == id) index = 2 + i;
     if (index < 0) return;
+    // HandleCommand returns InvalidCommand itself when a recognized payload cannot be decoded.
+    Status result = Status::InvalidCommand;
     auto reply = [&](Status status) {
+      result = status;
       ctx.SetCommandHandled();
       ctx.mCommandHandler.AddStatus(ctx.mRequestPath, status);
     };
@@ -187,6 +192,7 @@ class BedCommands : public CommandHandlerInterface {
       HandleCommand<OnOff::Commands::Toggle::DecodableType>(ctx, [&](auto&, const auto&) { power(Power::Toggle); });
     }
     if (!ctx.mCommandHandled) reply(Status::UnsupportedCommand);
+    diag::recordCommand(ctx.mCommandHandler.GetAccessingFabricIndex(), index, ctx.mRequestPath, result);
   }
 };
 BedCommands levels(LevelControl::Id), power(OnOff::Id);
@@ -235,7 +241,10 @@ bool begin() {
     if (event == MATTER_COMMISSIONING_WINDOW_CLOSED) windowOpen.store(false);
     if (event == MATTER_SECURE_SESSION_ESTABLISHED &&
         static_cast<chip::Transport::SecureSession::Type>(data->SecureSessionEstablished.SecureSessionType) ==
-            chip::Transport::SecureSession::Type::kCASE) ++caseSessions;
+            chip::Transport::SecureSession::Type::kCASE) {
+      ++caseSessions;
+      diag::sessionEstablished(data->SecureSessionEstablished.FabricIndex);
+    }
     if (event == MATTER_COMMISSIONING_SESSION_STARTED) inSession.store(true);
     if (event == MATTER_COMMISSIONING_SESSION_STOPPED || event == MATTER_FAIL_SAFE_TIMER_EXPIRED ||
         event == MATTER_COMMISSIONING_COMPLETE) inSession.store(false);
@@ -246,6 +255,7 @@ bool begin() {
   Matter.begin();
   if (!Matter.isStackStarted()) return false;
   esp_matter::lock::ScopedChipStackLock guard(portMAX_DELAY);
+  diag::begin();
   uint32_t actualPin = 0;
   auto* provider = chip::DeviceLayer::GetCommissionableDataProvider();
   if (!provider || provider->GetSetupPasscode(actualPin) != CHIP_NO_ERROR || actualPin != expectedPin) {
@@ -274,6 +284,13 @@ bool begin() {
 
 const char* pairingCode() { return started.load() ? onboarding : ""; }
 bool pairingActive() { return started.load() && (windowOpen.load() || inSession.load()); }
+bool pairingInProgress() { return inSession.load(); }
+uint64_t lastTelemetryMs() {
+  portENTER_CRITICAL(&mux);
+  const uint64_t timestamp = lastTelemetry;
+  portEXIT_CRITICAL(&mux);
+  return timestamp;
+}
 unsigned controllerSessionCount() { return caseSessions.load(); }
 bool pairingBoot() { return bleInUse(); }
 
@@ -356,6 +373,7 @@ void poll(keeson::Control& c, uint64_t now, bool txReady) {
     pending = false;
   }
   feedback = {{c.head, c.foot}, {c.positionValid[0], c.positionValid[1]}, c.fresh(now), positioning.activePreset()};
+  lastTelemetry = c.lastTelemetry;
   portEXIT_CRITICAL(&mux);
 }
 } // namespace bedmatter
