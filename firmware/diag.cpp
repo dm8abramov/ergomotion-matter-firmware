@@ -20,6 +20,7 @@ struct Activity {
   unsigned channel = 0;
   ConcreteCommandPath path{};
   Status result = Status::Success;
+  std::optional<uint8_t> level;
 };
 Activity history[CHIP_CONFIG_MAX_FABRICS]{};
 
@@ -128,8 +129,10 @@ void writeFabric(StringBuilderBase& json, const FabricSnapshot& row, uint64_t no
     constexpr const char* endpoints[] = {"head", "foot", "flat", "zero_g", "stop"};
     json.Add("{\"ago_s\":");
     writeAge(json, now, item.commandMs, 1000);
-    json.AddFormat(",\"endpoint\":\"%s\",\"command\":\"%s\",\"result\":\"%s\"}",
+    json.AddFormat(",\"endpoint\":\"%s\",\"command\":\"%s\",\"result\":\"%s\"",
                    endpoints[item.channel], commandName(item.path), resultName(item.result));
+    if (item.level) json.AddFormat(",\"target_percent\":%u", (*item.level * 100u + 127u) / 254u);
+    json.Add("}");
   } else json.Add("null");
   json.Add("}");
 }
@@ -183,12 +186,14 @@ void sessionEstablished(chip::FabricIndex index) {
   if (auto* item = allocateActivity(index)) item->sessionMs = esp_timer_get_time() / 1000;
 }
 
-void recordCommand(chip::FabricIndex index, unsigned channel, const ConcreteCommandPath& path, Status result) {
+void recordCommand(chip::FabricIndex index, unsigned channel, const ConcreteCommandPath& path, Status result,
+                   std::optional<uint8_t> level) {
   if (auto* item = allocateActivity(index)) {
     item->commandMs = esp_timer_get_time() / 1000;
     item->channel = channel;
     item->path = path;
     item->result = result;
+    item->level = level;
   }
 }
 

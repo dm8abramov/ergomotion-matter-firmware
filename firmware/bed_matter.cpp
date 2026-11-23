@@ -144,6 +144,7 @@ class BedCommands : public CommandHandlerInterface {
     if (index < 0) return;
     // HandleCommand returns InvalidCommand itself when a recognized payload cannot be decoded.
     Status result = Status::InvalidCommand;
+    std::optional<uint8_t> commandLevel;
     auto reply = [&](Status status) {
       result = status;
       ctx.SetCommandHandled();
@@ -169,7 +170,10 @@ class BedCommands : public CommandHandlerInterface {
     if (ctx.mRequestPath.mClusterId == LevelControl::Id && index < 2) {
       auto move = [&](HandlerContext&, const auto& data) {
         if (data.level == 255) reply(Status::ConstraintError);
-        else send(channel, data.level);
+        else {
+          commandLevel = data.level;
+          send(channel, data.level);
+        }
       };
       HandleCommand<LevelControl::Commands::MoveToLevel::DecodableType>(ctx, move);
       HandleCommand<LevelControl::Commands::MoveToLevelWithOnOff::DecodableType>(ctx, move);
@@ -192,7 +196,7 @@ class BedCommands : public CommandHandlerInterface {
       HandleCommand<OnOff::Commands::Toggle::DecodableType>(ctx, [&](auto&, const auto&) { power(Power::Toggle); });
     }
     if (!ctx.mCommandHandled) reply(Status::UnsupportedCommand);
-    diag::recordCommand(ctx.mCommandHandler.GetAccessingFabricIndex(), index, ctx.mRequestPath, result);
+    diag::recordCommand(ctx.mCommandHandler.GetAccessingFabricIndex(), index, ctx.mRequestPath, result, commandLevel);
   }
 };
 BedCommands levels(LevelControl::Id), power(OnOff::Id);
