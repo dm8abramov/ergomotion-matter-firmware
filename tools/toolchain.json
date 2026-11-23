@@ -1,0 +1,139 @@
+{
+  "cli": {
+    "url": "https://github.com/arduino/arduino-cli/releases/download/v1.6.0/arduino-cli_1.6.0_macOS_ARM64.tar.gz",
+    "sha256": "dc70f037fcbc8e7add892282bed5bab5eac317ff00bf0dd2f21e4a8e1d338a1c"
+  },
+  "builtin": {
+    "ctags": {
+      "version": "5.8-arduino12",
+      "url": "https://github.com/arduino/ctags/releases/download/v5.8-arduino12/ctags-5.8-arduino12-darwin_arm64.tar.gz",
+      "sha256": "bd6c405d7aff6e9af936563869558b701dfc140385551ad88ac21d8640248145"
+    },
+    "mdns-discovery": {
+      "version": "1.1.0",
+      "url": "https://github.com/arduino/mdns-discovery/releases/download/v1.1.0/mdns-discovery_v1.1.0_macOS_ARM64.tar.gz",
+      "sha256": "f6a221b01024f15de3370a6f3a7efe75f3ac745aef4d8cbb623ddbd57b13526c"
+    },
+    "serial-discovery": {
+      "version": "1.5.2",
+      "url": "https://github.com/arduino/serial-discovery/releases/download/v1.5.2/serial-discovery_v1.5.2_macOS_ARM64.tar.gz",
+      "sha256": "ab85fcd0f14207d97e9095831ce2ddc45718952b125a617695dd190a6a94272f"
+    },
+    "serial-monitor": {
+      "version": "0.15.0",
+      "url": "https://github.com/arduino/serial-monitor/releases/download/v0.15.0/serial-monitor_v0.15.0_macOS_ARM64.tar.gz",
+      "sha256": "2b9c5e93f36b07d3a89f7f9a62fa5fe95242042733f39f72eb29b46eea2a4a53"
+    }
+  },
+  "esp32": {
+    "name": "esp32",
+    "maintainer": "Espressif Systems",
+    "websiteURL": "https://github.com/espressif/arduino-esp32",
+    "email": "hristo@espressif.com",
+    "help": {
+      "online": "https://esp32.com"
+    },
+    "platforms": [
+      {
+        "name": "esp32",
+        "architecture": "esp32",
+        "version": "3.3.13",
+        "category": "ESP32",
+        "url": "https://github.com/espressif/arduino-esp32/releases/download/3.3.13/esp32-core-3.3.13.zip",
+        "archiveFileName": "esp32-core-3.3.13.zip",
+        "checksum": "SHA-256:291aad293e0b3e94a02de0df17f0fbd8c37e79d6c1312c8b33873155f279ba5c",
+        "size": "51727306",
+        "help": {
+          "online": ""
+        },
+        "boards": [
+          {
+            "name": "ESP32 Dev Board"
+          },
+          {
+            "name": "ESP32-C3 Dev Board"
+          },
+          {
+            "name": "ESP32-C5 Dev Board"
+          },
+          {
+            "name": "ESP32-C6 Dev Board"
+          },
+          {
+            "name": "ESP32-H2 Dev Board"
+          },
+          {
+            "name": "ESP32-P4 Dev Board"
+          },
+          {
+            "name": "ESP32-S2 Dev Board"
+          },
+          {
+            "name": "ESP32-S3 Dev Board"
+          },
+          {
+            "name": "Arduino Nano ESP32"
+          }
+        ],
+        "toolsDependencies": [
+          {
+            "packager": "esp32",
+            "name": "esp-rv32",
+            "version": "2610"
+          },
+          {
+            "packager": "esp32",
+            "name": "esptool_py",
+            "version": "5.3.1"
+          },
+          {
+            "packager": "esp32",
+            "name": "esp32c6-libs",
+            "version": "3.3.13"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "name": "esp-rv32",
+        "version": "2610",
+        "systems": [
+          {
+            "host": "arm64-apple-darwin",
+            "url": "https://github.com/espressif/crosstool-NG/releases/download/esp-14.4.0_20261030/riscv32-esp-elf-14.4.0_20261030-aarch64-apple-darwin.tar.gz",
+            "archiveFileName": "riscv32-esp-elf-14.4.0_20261030-aarch64-apple-darwin.tar.gz",
+            "checksum": "SHA-256:27d341d5383630b124557fd5c4fc457fd046b953edea54d631bbd87027e2909f",
+            "size": "179484653"
+          }
+        ]
+      },
+      {
+        "name": "esptool_py",
+        "version": "5.3.1",
+        "systems": [
+          {
+            "host": "arm64-apple-darwin",
+            "url": "https://github.com/espressif/esptool/releases/download/v5.3.1/esptool-v5.3.1-macos-arm64.tar.gz",
+            "archiveFileName": "esptool-v5.3.1-macos-arm64.tar.gz",
+            "checksum": "SHA-256:f63f7203d88cfe4c17aea34d6cf82769458ce204e49a05816c6384c2d299e6ca",
+            "size": "61218014"
+          }
+        ]
+      },
+      {
+        "name": "esp32c6-libs",
+        "version": "3.3.13",
+        "systems": [
+          {
+            "host": "arm64-apple-darwin",
+            "url": "https://github.com/espressif/arduino-esp32/releases/download/3.3.13/esp32c6-libs-3.3.13.zip",
+            "archiveFileName": "esp32c6-libs-3.3.13.zip",
+            "checksum": "SHA-256:cca948832ef609637cddb947294893d6f572c67d90057df8bef159a14f0ec1fc",
+            "size": 69448182
+          }
+        ]
+      }
+    ]
+  }
+}
