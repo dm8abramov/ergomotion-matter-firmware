@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read the Matter setup code or prepare the indicator for a USB upload."""
+"""Read diagnostics or the Matter setup code, or prepare the indicator for a USB upload."""
 import argparse
 import json
 import os
@@ -90,9 +90,16 @@ def prepare(port):
     return True
 
 
+def read_diag(port):
+    help_record = exchange_usb(port, 'HELP', {'type': 'help'})
+    if 'DIAG' not in help_record.get('commands', []):
+        raise ValueError('Установленная прошивка не поддерживает USB-команду DIAG.')
+    return exchange_usb(port, 'DIAG', {'type': 'diag'})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['code', 'flash-led'])
+    parser.add_argument('action', choices=['code', 'diag', 'flash-led'])
     parser.add_argument('--port', help='Native ESP32-C6 USB port, e.g. /dev/cu.usbmodem2101')
     args = parser.parse_args()
     device = args.port
@@ -111,6 +118,9 @@ def main():
         print('Продолжаю прошивку без подтверждения фиолетового света.', file=sys.stderr)
         return
     with open_usb(device) as port:
+        if args.action == 'diag':
+            print(json.dumps(read_diag(port), ensure_ascii=False, indent=2))
+            return
         code = exchange_usb(port, 'MATTER CODE', {'type': 'matter_code'})['code']
         if not isinstance(code, str) or len(code) != 11 or not code.isascii() or not code.isdigit():
             raise ValueError('Плата ещё не вернула код сопряжения. Дождитесь запуска Matter.')

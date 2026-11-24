@@ -3,6 +3,7 @@
 
 namespace bedmatter {
 bool begin();
+bool stackReady();
 void poll(keeson::Control& control, uint64_t now, bool txReady);
 bool active();
 bool pairingBoot();

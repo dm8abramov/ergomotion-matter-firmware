@@ -28,6 +28,16 @@ void ARDUINO_ISR_ATTR lineEdge(void*) {
   lastEdgeUs = static_cast<uint32_t>(esp_timer_get_time());
 }
 
+void disableWireTx() {
+  wireTxReady = false;
+  echoPending = false;
+  // A timed-out transfer may still use the encoder. The driver only deletes a stopped channel.
+  ESP_ERROR_CHECK_WITHOUT_ABORT(rmt_disable(wireTx));
+  if (ESP_ERROR_CHECK_WITHOUT_ABORT(rmt_del_channel(wireTx)) != ESP_OK) return;
+  wireTx = nullptr;
+  if (ESP_ERROR_CHECK_WITHOUT_ABORT(rmt_del_encoder(wireEncoder)) == ESP_OK) wireEncoder = nullptr;
+}
+
 void gap() {
   control.gap(esp_timer_get_time() / 1000);
   slotUsed = true;
@@ -58,6 +68,10 @@ void accept(uint8_t byte) {
 
 void begin() {
   wireTxReady = keeson::beginWireTx(kDataPin, wireTx, wireEncoder, wireSignal);
+  if (!wireTxReady) {
+    disableWireTx();
+    signalStatusError();
+  }
   ESP_ERROR_CHECK(gpio_install_isr_service(0));
   ESP_ERROR_CHECK(gpio_isr_handler_add(kDataPin, lineEdge, nullptr));
   uart_config_t config{};
@@ -76,7 +90,6 @@ void begin() {
   ESP_ERROR_CHECK(gpio_set_direction(kDataPin, GPIO_MODE_INPUT));
   ESP_ERROR_CHECK(gpio_set_intr_type(kDataPin, GPIO_INTR_ANYEDGE));
   ESP_ERROR_CHECK(gpio_intr_enable(kDataPin));
-  if (!wireTxReady) signalStatusError();
 }
 
 bool ready() { return wireTxReady; }
@@ -146,7 +159,7 @@ void transmitSlot() {
   gpio_set_direction(kDataPin, GPIO_MODE_INPUT);
   gpio_pullup_dis(kDataPin);
   if (result != ESP_OK) {
-    wireTxReady = false;
+    disableWireTx();
     control.fail(now / 1000, "TX_WRITE_FAILED");
     return;
   }

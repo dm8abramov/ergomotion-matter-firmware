@@ -1,9 +1,14 @@
 #include "diag.h"
 #include "bed_matter.h"
+#include "wifi_history.h"
+#include <WiFi.h>
+#include <algorithm>
+#include <atomic>
 #include <app/InteractionModelEngine.h>
 #include <app/server/Server.h>
 #include <app-common/zap-generated/cluster-objects.h>
 #include <esp_timer.h>
+#include <esp_system.h>
 #include <esp_wifi.h>
 #include <lib/support/StringBuilder.h>
 
@@ -13,6 +18,43 @@ using namespace chip;
 using namespace chip::app;
 using namespace chip::app::Clusters;
 using Status = Protocols::InteractionModel::Status;
+
+portMUX_TYPE wifiMux = portMUX_INITIALIZER_UNLOCKED;
+WifiHistory wifiHistory;
+std::atomic<bool> watchingWifi{false};
+std::atomic<bool> wifiDown{false};
+
+void wifiEvent(void*, esp_event_base_t, int32_t id, void* data) {
+  if (id != WIFI_EVENT_STA_CONNECTED && id != WIFI_EVENT_STA_DISCONNECTED) return;
+  const uint64_t now = esp_timer_get_time() / 1000;
+  const bool connected = id == WIFI_EVENT_STA_CONNECTED;
+  portENTER_CRITICAL(&wifiMux);
+  if (connected) wifiHistory.connected(now);
+  else wifiHistory.disconnected(now, static_cast<wifi_event_sta_disconnected_t*>(data)->reason);
+  portEXIT_CRITICAL(&wifiMux);
+  wifiDown.store(!connected);
+}
+
+const char* resetName() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power_on";
+    case ESP_RST_EXT: return "external";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: return "interrupt_watchdog";
+    case ESP_RST_TASK_WDT: return "task_watchdog";
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_DEEPSLEEP: return "deep_sleep";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_SDIO: return "sdio";
+    case ESP_RST_USB: return "usb";
+    case ESP_RST_JTAG: return "jtag";
+    case ESP_RST_EFUSE: return "efuse";
+    case ESP_RST_PWR_GLITCH: return "power_glitch";
+    case ESP_RST_CPU_LOCKUP: return "cpu_lockup";
+    default: return "unknown";
+  }
+}
 
 struct Activity {
   FabricIndex index = kUndefinedFabricIndex;
@@ -57,7 +99,7 @@ struct Snapshot {
 
 // Called under the CHIP lock. Only copy fixed-size state here; send the response after unlocking.
 void snapshot(Snapshot& out) {
-  auto& server = Server::GetInstance();
+  auto& server = chip::Server::GetInstance();
   out.window = server.GetCommissioningWindowManager().GetCommissioningMode();
   out.pairing = bedmatter::pairingInProgress();
   auto& table = server.GetFabricTable();
@@ -137,48 +179,103 @@ void writeFabric(StringBuilderBase& json, const FabricSnapshot& row, uint64_t no
   json.Add("}");
 }
 
-esp_err_t get(httpd_req_t* req) {
-  httpd_resp_set_type(req, "application/json");
-  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-  Snapshot state{};
-  auto& platform = DeviceLayer::PlatformMgr();
-  if (!platform.TryLockChipStack()) {
-    httpd_resp_set_status(req, "503 Service Unavailable");
-    return httpd_resp_sendstr(req, "{\"error\":\"matter_busy\"}");
-  }
-  snapshot(state);
-  platform.UnlockChipStack();
+using Report = StringBuilder<704 + 320 * CHIP_CONFIG_MAX_FABRICS>;
 
+// Both transports report the same snapshot. Keep the onboarding code out of USB diagnostic logs.
+const char* buildReport(Report& json, bool usb) {
+  Snapshot state{};
+  const bool started = bedmatter::stackReady();
+  const bool haveMatter = started && DeviceLayer::PlatformMgr().TryLockChipStack();
+  if (haveMatter) {
+    snapshot(state);
+    DeviceLayer::PlatformMgr().UnlockChipStack();
+  }
+
+  portENTER_CRITICAL(&wifiMux);
+  const WifiHistory wifi = wifiHistory;
+  portEXIT_CRITICAL(&wifiMux);
   const uint64_t telemetry = bedmatter::lastTelemetryMs();
   const uint64_t now = esp_timer_get_time() / 1000;
   wifi_ap_record_t ap{};
   const bool hasRssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
-  StringBuilder<384 + 320 * CHIP_CONFIG_MAX_FABRICS> json;
+  json.Add(usb ? "{\"type\":\"diag\"," : "{");
+  json.AddFormat("\"schema_version\":1,\"uptime_s\":%llu,\"reset_reason\":\"%s\",\"wifi_rssi_dbm\":",
+                 (unsigned long long)(now / 1000), resetName());
+  if (hasRssi) json.Add(int(ap.rssi));
+  else json.Add("null");
+  json.Add(",\"bed_telemetry_age_ms\":");
+  writeAge(json, now, telemetry, 1);
+  json.Add(",\"wifi_events\":");
+  if (watchingWifi) {
+    json.AddFormat("{\"disconnect_count\":%u,\"last_disconnect_ago_s\":", wifi.disconnects);
+    writeAge(json, now, wifi.lostMs, 1000);
+    json.Add(",\"reason\":");
+    if (wifi.disconnects) {
+      const char* name = WiFi.disconnectReasonName(static_cast<wifi_err_reason_t>(wifi.reason));
+      json.AddFormat("{\"code\":%u,\"name\":\"%s\"}", unsigned(wifi.reason), *name ? name : "UNKNOWN");
+    } else json.Add("null");
+    json.Add(",\"last_reconnect_ago_s\":");
+    writeAge(json, now, wifi.restoredMs, 1000);
+    json.Add("}");
+  } else json.Add("null");
+  if (!haveMatter) {
+    json.AddFormat(",\"error\":\"%s\"}", started ? "matter_busy" : "matter_not_ready");
+    return "503 Service Unavailable";
+  }
   const char* window = "closed";
   if (state.window == Dnssd::CommissioningMode::kEnabledBasic) window = "basic";
   if (state.window == Dnssd::CommissioningMode::kEnabledEnhanced) window = "enhanced";
   if (state.window == Dnssd::CommissioningMode::kEnabledJointFabric) window = "joint";
   const char* pairingStatus = state.pairing ? "pairing" : (state.count ? "paired" : "unpaired");
-  json.AddFormat("{\"schema_version\":1,\"uptime_s\":%llu,\"matter_pairing_code\":\"%s\","
-                 "\"pairing_status\":\"%s\",\"pairing_window\":\"%s\",\"wifi_rssi_dbm\":",
-                 (unsigned long long)(now / 1000), bedmatter::pairingCode(), pairingStatus, window);
-  if (hasRssi) json.Add(int(ap.rssi));
-  else json.Add("null");
-  json.Add(",\"bed_telemetry_age_ms\":");
-  writeAge(json, now, telemetry, 1);
-  json.Add(",\"fabrics\":[");
+  if (!usb) json.AddFormat(",\"matter_pairing_code\":\"%s\"", bedmatter::pairingCode());
+  json.AddFormat(",\"pairing_status\":\"%s\",\"pairing_window\":\"%s\",\"fabrics\":[", pairingStatus, window);
   for (size_t i = 0; i < state.count; ++i) {
     if (i) json.Add(",");
     writeFabric(json, state.fabrics[i], now);
   }
   json.Add("]}");
   if (!json.Fit()) {
-    httpd_resp_set_status(req, "500 Internal Server Error");
-    return httpd_resp_sendstr(req, "{\"error\":\"diag_too_large\"}");
+    json.Reset().Add(usb ? "{\"type\":\"diag\",\"error\":\"diag_too_large\"}" : "{\"error\":\"diag_too_large\"}");
+    return "500 Internal Server Error";
   }
+  return nullptr;
+}
+
+esp_err_t get(httpd_req_t* req) {
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  Report json;
+  if (const char* status = buildReport(json, false)) httpd_resp_set_status(req, status);
   return httpd_resp_sendstr(req, json.c_str());
 }
 } // namespace
+
+void writeUsbReport() {
+  Report json;
+  buildReport(json, true);
+  const char* cursor = json.c_str();
+  size_t left = strlen(cursor);
+  uint32_t lastWrite = millis();
+  while (left && Serial) {
+    const size_t chunk = std::min(left, size_t(Serial.availableForWrite()));
+    const size_t sent = chunk ? Serial.write(reinterpret_cast<const uint8_t*>(cursor), chunk) : 0;
+    if (sent) lastWrite = millis();
+    else if (millis() - lastWrite >= 2000) break;  // Host closed the monitor or stopped reading.
+    cursor += sent;
+    left -= sent;
+    if (left) vTaskDelay(1);
+  }
+}
+
+bool watchWifi() {
+  // Register before Matter starts the station, including its first association.
+  const esp_err_t loop = esp_event_loop_create_default();
+  watchingWifi = (loop == ESP_OK || loop == ESP_ERR_INVALID_STATE) &&
+      esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifiEvent, nullptr) == ESP_OK;
+  return watchingWifi;
+}
+
+bool wifiUnavailable() { return wifiDown.load(); }
 
 void begin() { chip::Server::GetInstance().GetFabricTable().AddFabricDelegate(&fabricEvents); }
 

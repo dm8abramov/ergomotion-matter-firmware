@@ -286,7 +286,8 @@ bool begin() {
   return true;
 }
 
-const char* pairingCode() { return started.load() ? onboarding : ""; }
+bool stackReady() { return started.load(); }
+const char* pairingCode() { return stackReady() ? onboarding : ""; }
 bool pairingActive() { return started.load() && (windowOpen.load() || inSession.load()); }
 bool pairingInProgress() { return inSession.load(); }
 uint64_t lastTelemetryMs() {

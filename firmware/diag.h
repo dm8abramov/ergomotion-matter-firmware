@@ -5,6 +5,9 @@
 #include <protocols/interaction_model/StatusCode.h>
 
 namespace diag {
+bool watchWifi();
+bool wifiUnavailable();
+void writeUsbReport();
 // These three hooks run under the Matter stack lock.
 void begin();
 void sessionEstablished(chip::FabricIndex fabric);

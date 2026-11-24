@@ -1,5 +1,6 @@
 #include "status_led.h"
 #include "control.h"
+#include "wifi_history.h"
 #include <cassert>
 #include <iostream>
 #include <utility>
@@ -66,5 +67,28 @@ int main() {
     {10500, S::MatterConnected}, {11500, S::Off}
   };
   assert(edges == matterExpected);
+  StatusLed wifiLed;
+  assert(wifiLed.update(0, false, false, false, false, true) == S::Power);
+  assert(wifiLed.update(1000, false, false, false, false, true) == S::Off);
+  assert(wifiLed.update(2000, false, false, false, false, true) == S::WifiOffline);
+  assert(wifiLed.update(2150, false, false, false, false, true) == S::Off);
+  assert(wifiLed.update(4000, false, false, false, false, true) == S::WifiOffline);
+  assert(wifiLed.update(4050, false, false, false, false, false) == S::Off);
+  assert(wifiLed.update(6000, false, false, true, false, true) == S::Error);
+  assert(wifiLed.update(6020, false, true, false, false, true) == S::Command);
+  assert(wifiLed.update(6040, false, true, false, true, true) == S::Update);
+
+  diag::WifiHistory history;
+  history.disconnected(50, 201);  // Initial join failed.
+  history.connected(100);
+  assert(!history.disconnects && !history.restoredMs);
+  history.disconnected(200, 200);
+  history.disconnected(300, 201);  // Retry cannot replace the cause of the loss.
+  assert(history.disconnects == 1 && history.lostMs == 200 && history.reason == 200);
+  history.connected(400);
+  history.connected(500);
+  assert(history.restoredMs == 400);
+  history.disconnected(600, 8);
+  assert(history.disconnects == 2 && history.lostMs == 600 && history.reason == 8 && !history.restoredMs);
   std::cout << "LED: boot, bed telemetry, Matter pairing and reconnection, faults, command and firmware update priority passed\n";
 }

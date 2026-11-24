@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 namespace keeson {
-enum class LedSignal : uint8_t { Off, Power, Bed, Command, Error, Update, MatterPairing, MatterConnected };
+enum class LedSignal : uint8_t { Off, Power, Bed, Command, Error, Update, MatterPairing, MatterConnected, WifiOffline };
 
 class StatusLed {
  public:
@@ -14,7 +14,7 @@ class StatusLed {
     }
   }
 
-  LedSignal update(uint64_t now, bool bedFresh, bool sending, bool error, bool flashing) {
+  LedSignal update(uint64_t now, bool bedFresh, bool sending, bool error, bool flashing, bool wifiDown = false) {
     if (error || (bedWasFresh && !bedFresh)) errorWaiting = true;
     if (bedFresh && !bedWasFresh) enqueue(LedSignal::Bed);
     bedWasFresh = bedFresh;
@@ -49,7 +49,8 @@ class StatusLed {
       nextChange = now + 500;
       return shown = LedSignal::MatterPairing;
     }
-    return shown;
+    // Only use idle time. Keep this recurring pulse out of the event queue.
+    return wifiDown && now % 2000 < 150 ? LedSignal::WifiOffline : LedSignal::Off;
   }
 
  private:
