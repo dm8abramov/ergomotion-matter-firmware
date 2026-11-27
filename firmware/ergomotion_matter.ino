@@ -3,6 +3,7 @@
 #include "bed_bus.h"
 #include "bed_matter.h"
 #include "diag.h"
+#include "runtime_diag.h"
 #include "ota.h"
 #include "ota_server.h"
 #include "service_button.h"
@@ -134,6 +135,7 @@ void setup() {
 }
 
 void loop() {
+  diag::loopTick(esp_timer_get_time() / 1000);
   bedbus::receive();
   const uint64_t now = esp_timer_get_time() / 1000;
   bedmatter::poll(bedbus::control, now, bedbus::ready());

@@ -25,7 +25,9 @@ def read_diag(address):
         data["http"] = response.status
         body = json.loads(response.read(16384))
         # A full /diag response includes the permanent Matter onboarding code.
-        for key in ("error", "uptime_s", "reset_reason", "wifi_rssi_dbm", "wifi_events", "bed_telemetry_age_ms"):
+        for key in ("schema_version", "error", "uptime_s", "reset_reason", "wifi_rssi_dbm", "wifi_ps_mode",
+                    "wifi_events", "bed_telemetry_age_ms", "loop_timing",
+                    "runtime_sample_uptime_ms", "min_free_heap_bytes", "events", "matter_lock", "tasks"):
             if key in body:
                 data[key] = body[key]
         if "fabrics" in body:

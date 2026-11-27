@@ -1,37 +1,16 @@
 #include "ota.h"
 #include "status_led.h"
-#include "ota_key.h"
+#include "lan_auth.h"
 #include <Arduino.h>
 #include <atomic>
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
-#include "esp_random.h"
-#include "mbedtls/pk.h"
 #include "mbedtls/sha256.h"
 
 namespace lan {
 namespace {
-constexpr char family[] = "ergomotion-c6-matter-v1";
 std::atomic<bool> writingImage{false};
-// The HTTP server dispatches one request at a time. Each accepted signature
-// consumes its challenge, even if the subsequent transfer fails.
-char nonce[33]{};
-uint32_t issued = 0;
-bool current() { return nonce[0] && millis() - issued < 60000; }
-
-void hex(const uint8_t* bytes, size_t length, char* out) {
-  const char* digits = "0123456789abcdef";
-  for (size_t i = 0; i < length; ++i) {
-    *out++ = digits[bytes[i] >> 4];
-    *out++ = digits[bytes[i] & 15];
-  }
-  *out = 0;
-}
-int nibble(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  return -1;
-}
+SignedChallenge otaChallenge;
 esp_err_t reject(httpd_req_t* req, const char* status, const char* msg) {
   signalStatusError();
   httpd_resp_set_status(req, status);
@@ -42,45 +21,22 @@ esp_err_t reject(httpd_req_t* req, const char* status, const char* msg) {
 esp_err_t info(httpd_req_t* req) {
   const auto* next = esp_ota_get_next_update_partition(nullptr);
   if (!next) return reject(req, "503 Service Unavailable", "No OTA slot");
-  if (!current()) {
-    uint8_t rnd[16]; esp_fill_random(rnd, sizeof(rnd));
-    hex(rnd, sizeof(rnd), nonce);
-    issued = millis();
-  }
   char elf[65], response[256];
   hex(esp_app_get_description()->app_elf_sha256, 32, elf);
   snprintf(response, sizeof(response),
            "{\"family\":\"%s\",\"slot\":\"%s\",\"elf\":\"%s\",\"nonce\":\"%s\",\"capacity\":%lu}",
-           family, esp_ota_get_running_partition()->label, elf, nonce, (unsigned long)next->size);
+           family, esp_ota_get_running_partition()->label, elf, otaChallenge.issue(), (unsigned long)next->size);
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_sendstr(req, response);
 }
 bool authorized(httpd_req_t* req, char (&digest)[65]) {
-  char encoded[145];
-  if (!current() || httpd_req_get_hdr_value_str(req, "X-OTA-SHA256", digest, sizeof(digest)) != ESP_OK ||
-      strlen(digest) != 64 || strspn(digest, "0123456789abcdef") != 64 ||
-      httpd_req_get_hdr_value_str(req, "X-OTA-Signature", encoded, sizeof(encoded)) != ESP_OK) return false;
-  size_t len = strlen(encoded);
-  if (!len || len % 2) return false;
-  uint8_t signature[72];
-  for (size_t i = 0; i < len; i += 2) {
-    int a = nibble(encoded[i]), b = nibble(encoded[i + 1]);
-    if (a < 0 || b < 0) return false;
-    signature[i / 2] = a * 16 + b;
-  }
+  if (httpd_req_get_hdr_value_str(req, "X-OTA-SHA256", digest, sizeof(digest)) != ESP_OK ||
+      strlen(digest) != 64 || strspn(digest, "0123456789abcdef") != 64) return false;
   char manifest[160];
-  int n = snprintf(manifest, sizeof(manifest), "%s\n%s\n%u\n%s\n", family, nonce, (unsigned)req->content_len, digest);
-  uint8_t hash[32];
-  if (n <= 0 || size_t(n) >= sizeof(manifest) ||
-      mbedtls_sha256(reinterpret_cast<uint8_t*>(manifest), n, hash, 0)) return false;
-  mbedtls_pk_context key;
-  mbedtls_pk_init(&key);
-  bool ok = !mbedtls_pk_parse_public_key(&key, reinterpret_cast<const uint8_t*>(otaPublicKey), sizeof(otaPublicKey)) &&
-            !mbedtls_pk_verify(&key, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, len / 2);
-  mbedtls_pk_free(&key);
-  if (ok) nonce[0] = 0;
-  return ok;
+  int n = snprintf(manifest, sizeof(manifest), "%s\n%s\n%u\n%s\n", family, otaChallenge.value(),
+                   (unsigned)req->content_len, digest);
+  return n > 0 && size_t(n) < sizeof(manifest) && otaChallenge.verify(req, "X-OTA-Signature", manifest);
 }
 
 esp_err_t writeImageAndRestart(httpd_req_t* req, const esp_partition_t* target, const char* expected) {

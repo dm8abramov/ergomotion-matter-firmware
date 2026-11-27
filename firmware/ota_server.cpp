@@ -4,6 +4,7 @@
 #include <esp_netif.h>
 #include <mdns.h>
 #include "ota.h"
+#include "coredump_http.h"
 #include "diag.h"
 #include "ota_server.h"
 #include "status_led.h"
@@ -32,12 +33,12 @@ bool startOtaServer() {
   httpd_handle_t server = nullptr;
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.stack_size = 12288;
-  cfg.max_uri_handlers = 3;
+  cfg.max_uri_handlers = 5;
   cfg.max_open_sockets = 2;
   cfg.lru_purge_enable = true;
   cfg.recv_wait_timeout = cfg.send_wait_timeout = 1;
   if (httpd_start(&server, &cfg) != ESP_OK) return false;
-  if (registerOta(server) != ESP_OK || diag::registerEndpoint(server) != ESP_OK) {
+  if (registerOta(server) != ESP_OK || registerCoreDump(server) != ESP_OK || diag::registerEndpoint(server) != ESP_OK) {
     httpd_stop(server);
     return false;
   }

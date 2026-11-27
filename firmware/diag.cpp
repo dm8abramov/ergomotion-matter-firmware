@@ -1,4 +1,5 @@
 #include "diag.h"
+#include "runtime_diag.h"
 #include "bed_matter.h"
 #include "wifi_history.h"
 #include <WiFi.h>
@@ -7,6 +8,7 @@
 #include <app/InteractionModelEngine.h>
 #include <app/server/Server.h>
 #include <app-common/zap-generated/cluster-objects.h>
+#include <esp_netif.h>
 #include <esp_timer.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
@@ -25,6 +27,8 @@ std::atomic<bool> watchingWifi{false};
 std::atomic<bool> wifiDown{false};
 
 void wifiEvent(void*, esp_event_base_t, int32_t id, void* data) {
+  if (id == WIFI_EVENT_STA_START) recordEvent("wifi.start");
+  if (id == WIFI_EVENT_STA_STOP) recordEvent("wifi.stop");
   if (id != WIFI_EVENT_STA_CONNECTED && id != WIFI_EVENT_STA_DISCONNECTED) return;
   const uint64_t now = esp_timer_get_time() / 1000;
   const bool connected = id == WIFI_EVENT_STA_CONNECTED;
@@ -32,7 +36,16 @@ void wifiEvent(void*, esp_event_base_t, int32_t id, void* data) {
   if (connected) wifiHistory.connected(now);
   else wifiHistory.disconnected(now, static_cast<wifi_event_sta_disconnected_t*>(data)->reason);
   portEXIT_CRITICAL(&wifiMux);
+  if (connected) recordEvent("wifi.connected");
+  else recordEvent("wifi.disconnected", static_cast<wifi_event_sta_disconnected_t*>(data)->reason);
   wifiDown.store(!connected);
+}
+
+void ipEvent(void*, esp_event_base_t, int32_t id, void* data) {
+  if (id == IP_EVENT_STA_GOT_IP) recordEvent("ip.got_v4");
+  if (id == IP_EVENT_STA_LOST_IP) recordEvent("ip.lost_v4");
+  if (id == IP_EVENT_GOT_IP6 && static_cast<ip_event_got_ip6_t*>(data)->esp_netif ==
+                                  esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")) recordEvent("ip.got_v6");
 }
 
 const char* resetName() {
@@ -179,30 +192,48 @@ void writeFabric(StringBuilderBase& json, const FabricSnapshot& row, uint64_t no
   json.Add("}");
 }
 
-using Report = StringBuilder<704 + 320 * CHIP_CONFIG_MAX_FABRICS>;
+const char* wifiPowerSaveMode() {
+  wifi_ps_type_t mode;
+  if (esp_wifi_get_ps(&mode) == ESP_OK) {
+    switch (mode) {
+      case WIFI_PS_NONE: return "\"WIFI_PS_NONE\"";
+      case WIFI_PS_MIN_MODEM: return "\"WIFI_PS_MIN_MODEM\"";
+      case WIFI_PS_MAX_MODEM: return "\"WIFI_PS_MAX_MODEM\"";
+    }
+  }
+  return "null";
+}
+
+using Report = StringBuilder<992 + 320 * CHIP_CONFIG_MAX_FABRICS>;
 
 // Both transports report the same snapshot. Keep the onboarding code out of USB diagnostic logs.
 const char* buildReport(Report& json, bool usb) {
   Snapshot state{};
   const bool started = bedmatter::stackReady();
   const bool haveMatter = started && DeviceLayer::PlatformMgr().TryLockChipStack();
+  if (started && !haveMatter) matterBusy();
   if (haveMatter) {
     snapshot(state);
     DeviceLayer::PlatformMgr().UnlockChipStack();
   }
 
+  const uint64_t telemetry = bedmatter::lastTelemetryMs();
   portENTER_CRITICAL(&wifiMux);
   const WifiHistory wifi = wifiHistory;
-  portEXIT_CRITICAL(&wifiMux);
-  const uint64_t telemetry = bedmatter::lastTelemetryMs();
   const uint64_t now = esp_timer_get_time() / 1000;
+  portEXIT_CRITICAL(&wifiMux);
   wifi_ap_record_t ap{};
   const bool hasRssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
   json.Add(usb ? "{\"type\":\"diag\"," : "{");
-  json.AddFormat("\"schema_version\":1,\"uptime_s\":%llu,\"reset_reason\":\"%s\",\"wifi_rssi_dbm\":",
+  json.AddFormat("\"schema_version\":2,\"uptime_s\":%llu,\"reset_reason\":\"%s\",\"wifi_rssi_dbm\":",
                  (unsigned long long)(now / 1000), resetName());
   if (hasRssi) json.Add(int(ap.rssi));
   else json.Add("null");
+  wifi_mode_t mode;
+  json.Add(",\"wifi_softap_enabled\":");
+  if (esp_wifi_get_mode(&mode) != ESP_OK) json.Add("null");
+  else json.Add(mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA ? "true" : "false");
+  json.Add(",\"wifi_ps_mode\":").Add(wifiPowerSaveMode());
   json.Add(",\"bed_telemetry_age_ms\":");
   writeAge(json, now, telemetry, 1);
   json.Add(",\"wifi_events\":");
@@ -241,38 +272,56 @@ const char* buildReport(Report& json, bool usb) {
   return nullptr;
 }
 
+bool sendReport(Report& base, void* ctx, SendBytes send) {
+  // Stream the history in bounded chunks, with one JSON root for both transports.
+  const size_t len = strlen(base.c_str());
+  return base.Fit() && len && base.c_str()[len - 1] == '}' &&
+         sendRuntimeReport(ctx, send, base.c_str(), len - 1);
+}
+
 esp_err_t get(httpd_req_t* req) {
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   Report json;
   if (const char* status = buildReport(json, false)) httpd_resp_set_status(req, status);
-  return httpd_resp_sendstr(req, json.c_str());
+  const auto chunk = [](void* ctx, const char* bytes, size_t len) {
+    return httpd_resp_send_chunk(static_cast<httpd_req_t*>(ctx), bytes, len) == ESP_OK;
+  };
+  return sendReport(json, req, chunk) ? httpd_resp_send_chunk(req, nullptr, 0) : ESP_FAIL;
+}
+
+bool usbChunk(void*, const char* cursor, size_t left) {
+  uint32_t lastWrite = millis();
+  while (left && Serial) {
+    const size_t chunk = std::min(left, size_t(Serial.availableForWrite()));
+    const size_t sent = chunk ? Serial.write(reinterpret_cast<const uint8_t*>(cursor), chunk) : 0;
+    if (sent) lastWrite = millis();
+    else if (millis() - lastWrite >= 2000) break;
+    cursor += sent;
+    left -= sent;
+    if (left) vTaskDelay(1);
+  }
+  return left == 0;
 }
 } // namespace
 
 void writeUsbReport() {
   Report json;
   buildReport(json, true);
-  const char* cursor = json.c_str();
-  size_t left = strlen(cursor);
-  uint32_t lastWrite = millis();
-  while (left && Serial) {
-    const size_t chunk = std::min(left, size_t(Serial.availableForWrite()));
-    const size_t sent = chunk ? Serial.write(reinterpret_cast<const uint8_t*>(cursor), chunk) : 0;
-    if (sent) lastWrite = millis();
-    else if (millis() - lastWrite >= 2000) break;  // Host closed the monitor or stopped reading.
-    cursor += sent;
-    left -= sent;
-    if (left) vTaskDelay(1);
-  }
+  sendReport(json, nullptr, usbChunk);
 }
 
 bool watchWifi() {
   // Register before Matter starts the station, including its first association.
   const esp_err_t loop = esp_event_loop_create_default();
-  watchingWifi = (loop == ESP_OK || loop == ESP_ERR_INVALID_STATE) &&
-      esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifiEvent, nullptr) == ESP_OK;
-  return watchingWifi;
+  if (loop != ESP_OK && loop != ESP_ERR_INVALID_STATE) return false;
+  watchingWifi = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifiEvent, nullptr) == ESP_OK;
+  // Per-packet netif notifications also enter the Matter event queue. Subscribe only to address changes.
+  bool ipReady = true;
+  for (int id : {IP_EVENT_STA_GOT_IP, IP_EVENT_STA_LOST_IP, IP_EVENT_GOT_IP6}) {
+    if (esp_event_handler_register(IP_EVENT, id, ipEvent, nullptr) != ESP_OK) ipReady = false;
+  }
+  return watchingWifi && ipReady;
 }
 
 bool wifiUnavailable() { return wifiDown.load(); }

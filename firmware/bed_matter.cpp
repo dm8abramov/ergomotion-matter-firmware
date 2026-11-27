@@ -1,6 +1,7 @@
 #include "bed_matter.h"
 #include "bed_bridge.h"
 #include "diag.h"
+#include "runtime_diag.h"
 #include "position_control.h"
 #include "ota.h"
 #include "status_led.h"
@@ -12,6 +13,7 @@
 #include <app/CommandHandlerInterfaceRegistry.h>
 #include <app/reporting/reporting.h>
 #include <app-common/zap-generated/cluster-objects.h>
+#include <esp_event.h>
 #include <esp_random.h>
 #include <esp_wifi.h>
 #include <platform/CommissionableDataProvider.h>
@@ -33,6 +35,16 @@ extern "C" bool bleInUse(void) {
   return requested;
 }
 
+// Matter preserves a saved AP when it enables the station. Select station-only
+// after driver initialization and before the radio can advertise an SSID.
+extern "C" esp_err_t __real_esp_wifi_start(void);
+extern "C" esp_err_t __wrap_esp_wifi_start(void) {
+  esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+  if (err != ESP_OK) return err;
+  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+  return __real_esp_wifi_start();
+}
+
 namespace bedmatter {
 namespace {
 using namespace chip::app;
@@ -47,6 +59,10 @@ std::atomic<bool> inSession{false}, commissioned{false}, windowOpen{false};
 std::atomic<unsigned> caseSessions{0};
 std::atomic<uint32_t> completedAt{0};
 char onboarding[12]{};
+
+void disableWifiPowerSave(void*, esp_event_base_t, int32_t, void*) {
+  if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) signalStatusError();
+}
 
 // CHIP serializes Invoke calls. The sketch services one request in its normal
 // bus loop. Taking the same lock to cancel on timeout prevents a late start.
@@ -233,6 +249,19 @@ bool begin() {
   uint32_t expectedPin = 0;
   if (!identity(expectedPin)) return false;
   Matter.onEvent([](matterEvent_t event, const chip::DeviceLayer::ChipDeviceEvent* data) {
+    // Keep only lifecycle events; the platform also forwards per-packet traffic.
+    switch (event) {
+      case MATTER_WIFI_CONNECTIVITY_CHANGE:
+        diag::recordEvent(data->WiFiConnectivityChange.Result == chip::DeviceLayer::kConnectivity_Established
+                              ? "matter.wifi_up" : "matter.wifi_down");
+        break;
+      case MATTER_COMMISSIONING_WINDOW_OPEN: diag::recordEvent("matter.window_open"); break;
+      case MATTER_COMMISSIONING_WINDOW_CLOSED: diag::recordEvent("matter.window_closed"); break;
+      case MATTER_COMMISSIONING_COMPLETE: diag::recordEvent("matter.commissioned"); break;
+      case MATTER_FABRIC_REMOVED: diag::recordEvent("matter.fabric_removed"); break;
+      case MATTER_SERVER_READY: diag::recordEvent("matter.ready"); break;
+      default: break;
+    }
     if (event == MATTER_FABRIC_WILL_BE_REMOVED) cancelMotion.store(true);
     if (event == MATTER_WIFI_CONNECTIVITY_CHANGE) {
       const bool connected = data->WiFiConnectivityChange.Result == chip::DeviceLayer::kConnectivity_Established;
@@ -246,6 +275,7 @@ bool begin() {
     if (event == MATTER_SECURE_SESSION_ESTABLISHED &&
         static_cast<chip::Transport::SecureSession::Type>(data->SecureSessionEstablished.SecureSessionType) ==
             chip::Transport::SecureSession::Type::kCASE) {
+      diag::recordEvent("matter.case_session", data->SecureSessionEstablished.FabricIndex);
       ++caseSessions;
       diag::sessionEstablished(data->SecureSessionEstablished.FabricIndex);
     }
@@ -256,6 +286,11 @@ bool begin() {
     if (event == MATTER_FABRIC_COMMITTED || event == MATTER_FABRIC_REMOVED ||
         event == MATTER_COMMISSIONING_COMPLETE) commissioned.store(Matter.isDeviceCommissioned());
   });
+  // Matter owns the Wi-Fi driver and starts the station during network setup.
+  if (!bleInUse() &&
+      esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_START, disableWifiPowerSave, nullptr) != ESP_OK) {
+    signalStatusError();
+  }
   Matter.begin();
   if (!Matter.isStackStarted()) return false;
   esp_matter::lock::ScopedChipStackLock guard(portMAX_DELAY);
@@ -278,8 +313,6 @@ bool begin() {
   code.toCharArray(onboarding, sizeof(onboarding));
   commissioned.store(Matter.isDeviceCommissioned());
   online.store(Matter.isWiFiConnected());
-  // Keep the normal operating mode responsive between AP beacons.
-  if (!bleInUse() && esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) signalStatusError();
   windowOpen.store(chip::Server::GetInstance().GetCommissioningWindowManager().IsCommissioningWindowOpen());
   started.store(true);
   publishFeedback(nullptr, nullptr);

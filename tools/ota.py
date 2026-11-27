@@ -19,7 +19,12 @@ def public_key(key):
     return subprocess.check_output(["openssl", "pkey", "-in", str(key), "-pubout"])
 
 
-def request(host, method, data=None, headers=None, timeout=8):
+def signature_hex(key, manifest):
+    return subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key)],
+                          input=manifest, stdout=subprocess.PIPE, check=True).stdout.hex()
+
+
+def request(host, method, data=None, headers=None, timeout=8, *, path="/ota", raw=False):
     if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
         raise ValueError("Укажите имя платы или IPv4-адрес без пути")
     command = ["curl", "-q", "--noproxy", "*", "--ipv4", "--http1.1", "--silent", "--show-error",
@@ -31,14 +36,14 @@ def request(host, method, data=None, headers=None, timeout=8):
         command += ["-H", "Expect:", "--data-binary", "@-"]
     for k, v in (headers or {}).items():
         command += ["-H", f"{k}: {v}"]
-    command += ["--url", f"http://{host}/ota"]
+    command += ["--max-filesize", "65536", "--url", f"http://{host}{path}"]
     result = subprocess.run(command, input=data, capture_output=True)
     body, _, code = result.stdout.rpartition(b"\n")
     if code and code != b"000" and code != b"200":
         raise ValueError(f"ESP32: HTTP {code.decode()} · {body.decode(errors='replace')[:200]}")
     if result.returncode:
         raise OSError(result.stderr.decode(errors="replace").strip())
-    return json.loads(body)
+    return body if raw else json.loads(body)
 
 
 def status(host):
@@ -66,10 +71,8 @@ def upload(host):
     expected_elf = image[176:208].hex()
     digest = hashlib.sha256(image).hexdigest()
     manifest = f"{FAMILY}\n{before['nonce']}\n{len(image)}\n{digest}\n".encode()
-    signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(KEY)],
-                               input=manifest, stdout=subprocess.PIPE, check=True).stdout
     headers = {"Content-Type": "application/octet-stream", "X-OTA-SHA256": digest,
-               "X-OTA-Signature": signature.hex()}
+               "X-OTA-Signature": signature_hex(KEY, manifest)}
     print(f"Передаю {len(image)} байт на {host}…", flush=True)
     try:
         request(host, "POST", image, headers, timeout=100)
