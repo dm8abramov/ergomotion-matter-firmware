@@ -125,7 +125,7 @@ void setup() {
   Serial.setTxTimeoutMs(0);
   Serial.begin(115200);
   bedbus::begin();
-  if (rmtInit(kLedPin, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000) &&
+  if (!rmtInit(kLedPin, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000) ||
       xTaskCreate(writeLed, "status-led", 3072, nullptr, 1, &ledTask) != pdPASS) {
     rmtDeinit(kLedPin);
     Serial.println("{\"type\":\"error\",\"error\":\"status_led_task_failed\"}");
