@@ -70,12 +70,12 @@ portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 bool pending = false, accepted = false;
 Channel requested = Channel::Stop;
 uint8_t requestedLevel = 0;
-Power requestedPower = Power::On;
+std::optional<Power> requestedPower;
 uint32_t submitted = 0;
-struct Feedback { uint16_t raw[2]; bool valid[2]; bool fresh; std::optional<Channel> preset; };
+struct Feedback { uint16_t raw[2]; bool valid[2]; bool fresh; std::optional<Channel> preset; bool on[2]; };
 Feedback feedback{};
 uint64_t lastTelemetry = 0;
-uint8_t previousLevel[2]{};
+void reportPower(MatterEndPoint& ep, bool on);
 
 // Reads and subscription reports must encode the same live state. The SDK
 // still serves the other OnOff attributes (features, startup settings, etc.).
@@ -122,7 +122,7 @@ void acknowledgeOutlets(Channel source, Power power) {
   chip::DeviceLayer::SystemLayer().StartTimer(chip::System::Clock::Milliseconds32(confirmationDelay), confirmOutlets, nullptr);
 }
 
-bool submit(Channel channel, uint8_t level, Power power) {
+bool submit(Channel channel, uint8_t level, std::optional<Power> power) {
   const uint32_t start = millis();
   portENTER_CRITICAL(&mux);
   requested = channel;
@@ -170,13 +170,18 @@ class BedCommands : public CommandHandlerInterface {
       reply(Status::UnsupportedAccess);
       return;
     }
-    auto send = [&](Channel channel, uint8_t level, Power power = Power::On) {
+    auto send = [&](Channel channel, uint8_t level, std::optional<Power> power = std::nullopt) {
       const bool ok = submit(channel, level, power);
-      if (ok && index < 2 && level) previousLevel[index] = level;
+      if (ok && index < 2 && channel != Channel::Stop) {
+        portENTER_CRITICAL(&mux);
+        const bool on = feedback.on[index];
+        portEXIT_CRITICAL(&mux);
+        reportPower(axes[index], on);
+      }
       reply(ok ? Status::Success : Status::Busy);
       const auto source = static_cast<Channel>(index);
       if (ok && (isPreset(channel) || channel == Channel::Stop)) {
-        acknowledgeOutlets(source, power);
+        acknowledgeOutlets(source, power.value_or(Power::On));
       } else if (!ok && source == Channel::Stop) {
         // Reconcile a controller that displayed On before receiving Busy.
         acknowledgeOutlets(source, Power::Off);
@@ -197,19 +202,9 @@ class BedCommands : public CommandHandlerInterface {
       HandleCommand<LevelControl::Commands::Stop::DecodableType>(ctx, stop);
       HandleCommand<LevelControl::Commands::StopWithOnOff::DecodableType>(ctx, stop);
     } else if (ctx.mRequestPath.mClusterId == OnOff::Id) {
-      auto power = [&](Power operation) {
-        if (isPreset(channel) || channel == Channel::Stop) {
-          send(channel, 0, operation);
-          return;
-        }
-        const bool on = operation == Power::Toggle ? !axes[index].getOnOff() : operation == Power::On;
-        if (!on) send(channel, 0);
-        else if (axes[index].getOnOff() || !previousLevel[index]) reply(Status::Success);
-        else send(channel, previousLevel[index]);
-      };
-      HandleCommand<OnOff::Commands::On::DecodableType>(ctx, [&](auto&, const auto&) { power(Power::On); });
-      HandleCommand<OnOff::Commands::Off::DecodableType>(ctx, [&](auto&, const auto&) { power(Power::Off); });
-      HandleCommand<OnOff::Commands::Toggle::DecodableType>(ctx, [&](auto&, const auto&) { power(Power::Toggle); });
+      HandleCommand<OnOff::Commands::On::DecodableType>(ctx, [&](auto&, const auto&) { send(channel, 0, Power::On); });
+      HandleCommand<OnOff::Commands::Off::DecodableType>(ctx, [&](auto&, const auto&) { send(channel, 0, Power::Off); });
+      HandleCommand<OnOff::Commands::Toggle::DecodableType>(ctx, [&](auto&, const auto&) { send(channel, 0, Power::Toggle); });
     }
     if (!ctx.mCommandHandled) reply(Status::UnsupportedCommand);
     diag::recordCommand(ctx.mCommandHandler.GetAccessingFabricIndex(), index, ctx.mRequestPath, result, commandLevel);
@@ -352,9 +347,10 @@ void requestPairing() {
   }, 0) != CHIP_NO_ERROR) signalStatusError();
 }
 
+namespace {
 // Compare against the live attributes. The SDK may have restored a stored
 // level before the first telemetry report after a power cycle.
-static void reportPower(MatterEndPoint& ep, bool on) {
+void reportPower(MatterEndPoint& ep, bool on) {
   esp_matter_attr_val_t val{};
   constexpr auto attr = OnOff::Attributes::OnOff::Id;
   if (ep.getAttributeVal(OnOff::Id, attr, &val) && val.val.b != on) {
@@ -362,6 +358,7 @@ static void reportPower(MatterEndPoint& ep, bool on) {
     ep.updateAttributeVal(OnOff::Id, attr, &val);
   }
 }
+} // namespace
 
 // Runs under the CHIP lock. The bus loop never waits for a network operation.
 static void publishFeedback(chip::System::Layer*, void*) {
@@ -383,13 +380,14 @@ static void publishFeedback(chip::System::Layer*, void*) {
   for (unsigned i = 0; i < 2; ++i) {
     if (!sample.valid[i]) continue;
     const uint8_t level = positionLevel(i, sample.raw[i]);
-    if (!level) reportPower(axes[i], false);
+    const bool on = sample.on[i];
+    if (!on) reportPower(axes[i], false);
     auto value = esp_matter_nullable_uint8(level ? level : 1);
     esp_matter_attr_val_t current{};
     constexpr auto attr = LevelControl::Attributes::CurrentLevel::Id;
     if (axes[i].getAttributeVal(LevelControl::Id, attr, &current) && current.val.u8 != value.val.u8)
       axes[i].updateAttributeVal(LevelControl::Id, attr, &value);
-    if (level) reportPower(axes[i], true);
+    if (on) reportPower(axes[i], true);
   }
 }
 
@@ -410,7 +408,8 @@ void poll(keeson::Control& c, uint64_t now, bool txReady) {
                positioning.command(requested, requestedLevel, c, now, ready, requestedPower);
     pending = false;
   }
-  feedback = {{c.head, c.foot}, {c.positionValid[0], c.positionValid[1]}, c.fresh(now), positioning.activePreset()};
+  feedback = {{c.head, c.foot}, {c.positionValid[0], c.positionValid[1]}, c.fresh(now), positioning.activePreset(),
+              {positioning.axisOn(0, c.head), positioning.axisOn(1, c.foot)}};
   lastTelemetry = c.lastTelemetry;
   portEXIT_CRITICAL(&mux);
 }

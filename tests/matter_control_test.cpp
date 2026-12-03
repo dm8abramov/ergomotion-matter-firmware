@@ -20,9 +20,9 @@ struct Bed {
     c.observe(ms, 0, automatic, head, foot);
     p.tick(c, ms, true);
   }
-  bool send(Channel ch, uint8_t level = 0, Power power = Power::On) {
+  bool send(Channel ch, uint8_t level = 0, std::optional<Power> power = std::nullopt) {
     const bool ok = p.command(ch, level, c, ms, true, power);
-    if (ch == Channel::Stop) stopPulse.command(ok ? power : Power::Off, ms);
+    if (ch == Channel::Stop) stopPulse.command(ok ? power.value_or(Power::On) : Power::Off, ms);
     return ok;
   }
   bool outlet(Channel ch, Power power) { return send(ch, 0, power); }
@@ -51,7 +51,108 @@ void checkOutletConfirmation(Bed& bed, bool flatOn, bool zeroGOn, bool stopOn = 
   assert(flat.value == flatOn && zeroG.value == zeroGOn && stop.value == stopOn);
 }
 
+void checkAxisPower() {
+  AxisPower axis;
+  assert(axis.on(true) && !axis.resume(true)); // Raised by the remote before any Matter command.
+  assert(!axis.on(false) && !axis.resume(false)); // No level to restore yet.
+  axis.accepted(180);
+  assert(!axis.resume(true));
+  axis.accepted(0); // Off: the axis is descending and above zero.
+  axis.reported(90, true);
+  assert(!axis.on(true) && axis.resume(true) == 180);
+  axis.reported(95, true); // Coasting up after Off interrupted a rise.
+  axis.reported(70, false); // Held in place by a repeated Off.
+  axis.reported(71, false); // Feedback jitter is not a remote rise.
+  assert(!axis.on(true) && axis.resume(true) == 180);
+  axis.reported(80, false); // Raised by the remote: On again.
+  assert(axis.on(true) && !axis.resume(true));
+  axis.accepted(0);
+  axis.cancelOff(); // On holds the axis and clears the Off indication.
+  assert(axis.on(true) && !axis.resume(true));
+  axis.accepted(0);
+  axis.reported(0, false); // Landed: Off is now the real state.
+  assert(axis.resume(false) == 180);
+  axis.reported(40, false); // Raised by the remote afterwards: On must not move it.
+  assert(axis.on(true) && !axis.resume(true));
+}
+
+void checkRepeatedOff() {
+  Bed b(12000, 0);
+  for (int i = 0; i < 3; ++i) b.report(12000, 0);
+  assert(b.send(Channel::Head, 0, Power::Off));
+  b.packet(2);
+  b.report(9000, 0);
+  b.packet(2);
+  assert(b.send(Channel::Head, 0, Power::Off)); // Second Off stops in place.
+  b.packet(0);
+  for (int i = 0; i < 4; ++i) b.report(8900, 0);
+  b.quiet();
+  assert(!b.p.active() && !b.c.armed);
+  assert(b.send(Channel::Head, 0, Power::Off)); // Off at rest descends again.
+  b.packet(2);
+  assert(b.send(Channel::Head, 0)); // MoveToLevel(0) keeps descending.
+  b.packet(2);
+}
+
+void checkOnDuringOff() {
+  for (Channel section : {Channel::Head, Channel::Foot}) {
+    const unsigned axis = section == Channel::Head ? 0 : 1;
+    const unsigned down = 2U << (2 * axis);
+    const Channel other = section == Channel::Head ? Channel::Foot : Channel::Head;
+    const unsigned otherUp = section == Channel::Head ? 4 : 1;
+    Bed bed(12000, 9000);
+    assert(bed.send(section, 220)); // This target would raise the section if restored.
+    assert(bed.send(other, 240));
+    assert(bed.outlet(section, Power::Off));
+    bed.packet(down | otherUp);
+    const uint16_t head = axis == 0 ? 11000 : 13000;
+    const uint16_t foot = axis == 0 ? 10000 : 8000;
+    bed.report(head, foot);
+    const uint16_t heldPosition = axis == 0 ? head : foot;
+    assert(!bed.p.axisOn(axis, heldPosition));
+    assert(bed.outlet(section, Power::On));
+    bed.packet(otherUp);
+    assert(bed.p.axisOn(axis, heldPosition));
+    assert(bed.outlet(section, Power::On));
+    bed.packet(otherUp); // A repeated On must not restart the held motor.
+    bed.report(head, foot);
+    bed.packet(otherUp);
+  }
+
+  Bed remote(8000, 0); // Raised by the remote, with no saved level to restore.
+  assert(remote.outlet(Channel::Head, Power::Off));
+  assert(remote.outlet(Channel::Head, Power::Toggle)); // Before the first down packet.
+  remote.packet(0);
+  for (int i = 0; i < 4; ++i) remote.report(8000, 0);
+  remote.quiet();
+  assert(remote.p.axisOn(0, remote.c.head) && !remote.p.active());
+
+  Bed landed(8000, 0);
+  assert(landed.send(Channel::Head, 180));
+  assert(landed.outlet(Channel::Head, Power::Off));
+  landed.packet(2);
+  landed.report(5000, 0);
+  assert(landed.outlet(Channel::Head, Power::On));
+  landed.packet(0);
+  for (int i = 0; i < 4; ++i) landed.report(4950, 0); // Allow for mechanical coast.
+  landed.quiet();
+  assert(landed.outlet(Channel::Head, Power::Off));
+  landed.packet(2);
+  landed.report(0, 0);
+  landed.packet(0);
+  for (int i = 0; i < 4; ++i) landed.report(0, 0);
+  assert(landed.outlet(Channel::Head, Power::On));
+  landed.packet(1);
+  landed.report(8000, 0);
+  landed.packet(1); // Restore the explicit target, above the intermediate hold.
+  landed.report(16200, 0);
+  landed.packet(0);
+}
+
 int main() {
+  checkAxisPower();
+  checkRepeatedOff();
+  checkOnDuringOff();
   // Same feedback as a physical remote must never start motors on its own.
   Bed b;
   b.report(1500, 2000);
